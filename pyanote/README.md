@@ -44,3 +44,7 @@ pyanote/.venv/bin/python pyanote/transcribe.py \
 
 Prints speaker turns and saves JSON with word timestamps and speaker labels.
 Timestamped logs show stage starts, completions, and elapsed time.
+
+Whisper uses pyannote's safe cut points for batched transcription with VAD disabled.
+Chunks longer than Whisper's context window (30 seconds) are split further to avoid
+truncation. If no cut points are supplied, it uses fixed 30-second windows.

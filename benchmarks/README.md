@@ -75,11 +75,13 @@ uv pip install --python /workspace/venvs/premium/bin/python \
   'pyannoteai-local[io]==4.0.0' 'pyannoteai-stt[faster-whisper]'
 uv pip install --python /workspace/venvs/premium/bin/python \
   -r benchmarks/requirements-runner.txt
+uv pip install --python /workspace/venvs/premium/bin/python \
+  requests
 
 /workspace/venvs/premium/bin/python benchmarks/run_premium.py --describe-backend
 /workspace/venvs/premium/bin/python benchmarks/run_premium.py \
   --label l40s-premium --data-dir /data \
-  --batch-sizes 32 64 128 --modes accuracy --repeats 3
+  --batch-sizes 32 64 128 --modes accuracy --repeats 1 --language fr
 ```
 
 The premium runner defaults to `Systran/faster-whisper-large-v2`, matching the
