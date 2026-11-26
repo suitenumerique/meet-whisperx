@@ -1,6 +1,7 @@
 """Check the vLLM protocol and pyannote adapter without a GPU."""
 
 from base64 import b64decode
+from contextlib import contextmanager
 import importlib.util
 from io import BytesIO
 import json
@@ -48,13 +49,25 @@ class NemotronTests(unittest.TestCase):
             context_terms=("Élodie Martin", "Visio"),
             context="Réunion sur le déploiement de Visio.",
         )
+        self.addCleanup(self.adapter.close)
         self.audio = np.zeros(65 * 16000, dtype=np.float32)
 
+    @contextmanager
     def mock_client(self, handler):
-        client = httpx.Client(transport=httpx.MockTransport(handler))
-        return patch.object(httpx, "Client", return_value=client)
+        with httpx.Client(transport=httpx.MockTransport(handler)) as client:
+            with patch.object(self.adapter, "_client", client):
+                yield client
+
+    def test_reuses_http_client_across_transcriptions(self):
+        handler = Mock(side_effect=lambda _: completion("Bonjour."))
+        with self.mock_client(handler) as client:
+            for _ in range(2):
+                self.adapter.transcribe(self.audio[:16000])
+                self.assertFalse(client.is_closed)
+        self.assertEqual(handler.call_count, 2)
 
     def test_transcribe_sends_concurrent_wav_requests_and_keeps_clip_order(self):
+        self.adapter.target_max_duration = 120
         first_two = Barrier(2, timeout=3)
         waveform = np.zeros(245 * 16000, dtype=np.float32)
         waveform[120 * 16000] = 0.25

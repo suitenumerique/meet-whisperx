@@ -42,6 +42,7 @@ class BatchedNemotronSTT(STT):
         if batch_size < 1:
             raise ValueError("STT batch size must be at least 1")
         self.batch_size = batch_size
+        self.audio_duration = None
         self.base_url = base_url.rstrip("/")
         self.prompt = TRANSCRIPTION_PROMPT
         if context or context_terms:
@@ -50,12 +51,26 @@ class BatchedNemotronSTT(STT):
             self.prompt += "\nRecording context: " + context
         if context_terms:
             self.prompt += "\nContext terms: " + ", ".join(context_terms)
+        self._client = httpx.Client(
+            timeout=300,
+            limits=httpx.Limits(
+                max_connections=batch_size, max_keepalive_connections=batch_size
+            ),
+            trust_env=False,
+        )
+        self._executor = ThreadPoolExecutor(max_workers=batch_size)
 
-    def _transcribe_clip(self, bounds, *, client, waveform, word_timestamps):
+    def close(self):
+        self._executor.shutdown()
+        self._client.close()
+
+    def _transcribe_clip(self, bounds, *, waveform, word_timestamps):
         start, end = bounds
         offset = start / self.sample_rate
         end_time = end / self.sample_rate
+        encode_started = perf_counter()
         url = wav_data_url(waveform[start:end], self.sample_rate)
+        encode_elapsed = perf_counter() - encode_started
         body = {
             "model": self.id,
             "messages": [
@@ -78,7 +93,9 @@ class BatchedNemotronSTT(STT):
         if word_timestamps:
             body["mm_processor_kwargs"] = {"capture_ctc_timestamps": True}
         try:
-            response = client.post(f"{self.base_url}/chat/completions", json=body)
+            request_started = perf_counter()
+            response = self._client.post(f"{self.base_url}/chat/completions", json=body)
+            request_elapsed = perf_counter() - request_started
             response.raise_for_status()
             result = response.json()
             choice = result["choices"][0]
@@ -114,9 +131,16 @@ class BatchedNemotronSTT(STT):
                 f"Nemotron request failed at {offset:.3f}s: {error}"
             ) from error
 
-        return {"start": offset, "end": end_time, "text": text}, words
+        return (
+            {"start": offset, "end": end_time, "text": text},
+            words,
+            encode_elapsed,
+            request_elapsed,
+        )
 
     def _transcribe(self, waveform, cut_points=None, *, word_timestamps=False):
+        duration = len(waveform) / self.sample_rate
+        self.audio_duration = duration
         clips = clip_samples(
             len(waveform), cut_points, self.sample_rate, self.target_max_duration
         )
@@ -129,38 +153,31 @@ class BatchedNemotronSTT(STT):
             self.batch_size,
             self.base_url,
         )
-        workers = min(self.batch_size, len(clips))
-        with (
-            httpx.Client(
-                timeout=300,
-                limits=httpx.Limits(
-                    max_connections=workers, max_keepalive_connections=workers
-                ),
-                trust_env=False,
-            ) as client,
-            ThreadPoolExecutor(max_workers=workers) as executor,
+        transcribe_clip = partial(
+            self._transcribe_clip, waveform=waveform, word_timestamps=word_timestamps
+        )
+        # vLLM schedules concurrent requests together. Consume results in clip order.
+        segments = []
+        words = []
+        max_encode = max_request = 0.0
+        for segment, clip_words, encode_time, request_time in self._executor.map(
+            transcribe_clip, clips
         ):
-            transcribe_clip = partial(
-                self._transcribe_clip,
-                client=client,
-                waveform=waveform,
-                word_timestamps=word_timestamps,
-            )
-            # vLLM schedules concurrent requests together. Consume results in clip order.
-            segments = []
-            words = []
-            for segment, clip_words in executor.map(transcribe_clip, clips):
-                segments.append(segment)
-                words.extend(clip_words)
+            segments.append(segment)
+            words.extend(clip_words)
+            max_encode = max(max_encode, encode_time)
+            max_request = max(max_request, request_time)
 
         elapsed = perf_counter() - started
-        duration = len(waveform) / self.sample_rate
         logger.info(
-            "Nemotron FP8 ASR finished in %.2fs (audio=%.2fs, RTFx=%.2f, word_timestamps=%s)",
+            "Nemotron FP8 ASR finished in %.2fs (audio=%.2fs, RTFx=%.2f, "
+            "word_timestamps=%s, max_wav_encode=%.3fs, max_http_request=%.3fs)",
             elapsed,
             duration,
             duration / elapsed,
             word_timestamps,
+            max_encode,
+            max_request,
         )
         return segments, words
 
