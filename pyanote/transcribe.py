@@ -124,8 +124,11 @@ def main():
                 stt.transcribe(decode_audio(str(args.warmup_file), stt.sample_rate))
             logger.info("Transcribing benchmark input: %s", args.audio)
             segments = stt.transcribe(decode_audio(str(args.audio), stt.sample_rate))
+            print(
+                " ".join(segment["text"] for segment in segments if segment["text"]),
+                flush=True,
+            )
             save_result(output, {"model": stt.id, "dtype": "fp8", "segments": segments})
-            print(" ".join(segment["text"] for segment in segments if segment["text"]))
             return
     else:
         from whisper_stt import BatchedWhisperSTT
@@ -157,12 +160,13 @@ def main():
         )
         result = pipeline.transcribe(str(args.audio), stt)
         logger.info("Full pipeline finished in %.2fs", perf_counter() - stage_started)
-        save_result(output, result)
         for turn in result["turn_level_transcription"]:
             print(
                 f"{turn['start']:8.2f}–{turn['end']:8.2f} "
-                f"{turn['speaker']}: {turn['text']}"
+                f"{turn['speaker']}: {turn['text']}",
+                flush=True,
             )
+        save_result(output, result)
     finally:
         logger.info("Releasing pyannote pipeline")
         pipeline.drop()
@@ -170,11 +174,18 @@ def main():
     logger.info("Job finished in %.2fs", perf_counter() - started)
 
 
+def json_default(value):
+    if hasattr(value, "tolist"):
+        return value.tolist()
+    raise TypeError(f"Object of type {type(value).__name__} is not JSON serializable")
+
+
 def save_result(output, result):
     logger.info("Saving transcription to %s", output)
     output.parent.mkdir(parents=True, exist_ok=True)
     output.write_text(
-        json.dumps(result, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
+        json.dumps(result, default=json_default, ensure_ascii=False, indent=2) + "\n",
+        encoding="utf-8",
     )
     logger.info("Transcription saved")
 
