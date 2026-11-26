@@ -18,7 +18,7 @@ TRANSCRIPTION_PROMPT = (
     "Transcribe the audio word for word in the original languages. Preserve fillers, "
     "hesitations, repetitions, false starts, and language switches. Preserve the exact "
     "names, numbers, and units you hear. Use punctuation and capitalization. "
-    "Return only the transcript, without translation, paraphrase, or invented words. You should expect to have only one speaker in the audio you receive. It's likely to be in French and use a log of administrative Jargon / accronimes that you should transcribe properly."
+    "Return only the transcript, without translation, paraphrase, or invented words. You should expect to have only one speaker in the audio you receive. It's likely to be in French and use a lot of administrative Jargon / accronimes that you should transcribe properly."
 )
 
 
@@ -36,7 +36,7 @@ def wav_data_url(audio, sample_rate):
 class BatchedNemotronSTT(STT):
     id = MODEL_ID
     sample_rate = 16000
-    target_max_duration = 60 * 20
+    target_max_duration = 60 * 5
 
     def __init__(self, batch_size=8, *, base_url, context_terms=(), context=None):
         if batch_size < 1:

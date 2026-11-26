@@ -59,8 +59,30 @@ Follow the model card's environment instructions and download the FP8 checkpoint
 to the directory used below. NVIDIA validated its reference profile on an
 RTX PRO 6000 Blackwell (96 GB). [NVIDIA FP8 environment setup](https://huggingface.co/nvidia/NVIDIA-Nemotron-3.5-Transcribe-30B-A4B-FP8#quantized-runtime-and-environment)
 
+Need at least 100Gb of disk.
+
+```bash
+git clone https://github.com/NVIDIA-NeMo/Speech.git nemo-speech
+cd nemo-speech
+
+uv venv --python 3.13 .venv
+UV_PROJECT_ENVIRONMENT="$PWD/.venv" uv sync \
+  --locked --extra asr --extra vllm --no-install-project
+
+uv pip install --python .venv/bin/python --no-deps \
+  -e . 'av==19.0.2' 'opencv-python-headless==5.0.0.93'
+
+source .venv/bin/activate
+nvcc --version
+vllm --version
+vllm download-kernels
+
+hf download nvidia/NVIDIA-Nemotron-3.5-Transcribe-30B-A4B-FP8 \
+  --local-dir ./NVIDIA-Nemotron-3.5-Transcribe-30B-A4B-FP8
+```
+
 Start the server in that environment. This profile limits context and concurrency
-for the pipeline's 30-second clips.
+for Nemotron clips up to 20 minutes.
 
 ```bash
 export VLLM_PLUGINS=nemo_speechlm
@@ -73,9 +95,9 @@ vllm serve ./NVIDIA-Nemotron-3.5-Transcribe-30B-A4B-FP8 \
   --gpu-memory-utilization 0.85 --max-model-len 8192 \
   --max-num-seqs 16 --max-num-batched-tokens 4096 \
   --enable-chunked-prefill --no-enable-prefix-caching \
-  --use-replayssm --mamba-backend flashinfer --mamba-cache-mode none \
+   --mamba-backend triton --mamba-cache-mode none \
   --mm-processor-cache-gb 0 --no-async-scheduling \
-  --limit-mm-per-prompt '{"audio":{"count":1,"length":480000}}' \
+  --limit-mm-per-prompt '{"audio":{"count":1,"length":4800000}}' \
   --speculative-config '{"method":"mtp","num_speculative_tokens":8}' \
   --reasoning-parser nemotron_v3 --trust-request-mm-kwargs \
   --middleware nemo.collections.speechlm2.vllm.salm.ctc_serving.ctc_timestamp_middleware
@@ -97,11 +119,12 @@ pyanote/.venv/bin/python pyanote/transcribe.py \
 ```
 
 The client defaults to `http://127.0.0.1:8000/v1`. Use `--nemotron-url` if the
-server listens on a different port. Both backends use pyannote's safe cuts and
-cap clips at 30 seconds. With Nemotron, `--stt-batch-size` sets the number of
-in-flight clip requests available for vLLM to batch.
+server listens on a different port. Both backends use pyannote's safe cuts.
+Nemotron caps clips at 20 minutes and Whisper caps them at 30 seconds. With
+Nemotron, `--stt-batch-size` sets the number of in-flight clip requests available
+for vLLM to batch.
 
-Use `--stt-only` to benchmark Nemotron on fixed 30-second windows and save clip
+Use `--stt-only` to benchmark Nemotron on fixed 20-minute windows and save clip
 text and bounds. This mode skips word alignment and diarization and runs
 without a pyannote jobs key.
 
@@ -112,10 +135,19 @@ pyanote/.venv/bin/python pyanote/transcribe.py \
   -o /data/meeting.nemotron-asr.json
 ```
 
+Both Nemotron modes save an `AudioTranscriptionVerbose` JSON document with the
+recording duration, combined text, and segments. Full runs include speaker labels
+and aligned words. The word lists are empty in `--stt-only` mode. Use
+`--language fr` to supply the language metadata. The JSON uses `und` when
+language metadata is unavailable. This flag only affects the JSON.
+
 The `Nemotron FP8 ASR finished` log reports elapsed time and audio seconds
-processed per wall-clock second (RTFx). The timer includes request encoding and
-transport. It includes CTC alignment for the full pipeline. Use enough warm-up
-audio to exercise the chosen concurrency before measuring throughput.
+processed per wall-clock second (RTFx) for each ASR call. It also reports the
+maximum WAV preparation and HTTP request times across the clips as
+`max_wav_encode` and `max_http_request`. HTTP time includes server processing
+and, in the full pipeline, CTC alignment. vLLM can batch up to the number of clips available in an
+ASR call. Use enough warm-up audio to exercise the chosen concurrency before
+measuring throughput.
 
 ### Transcription prompt and context
 
