@@ -36,7 +36,7 @@ def wav_data_url(audio, sample_rate):
 class BatchedNemotronSTT(STT):
     id = MODEL_ID
     sample_rate = 16000
-    target_max_duration = 30
+    target_max_duration = 60 * 20
 
     def __init__(self, batch_size=8, *, base_url, context_terms=(), context=None):
         if batch_size < 1:
@@ -70,7 +70,7 @@ class BatchedNemotronSTT(STT):
             "temperature": 0,
             "top_p": 1,
             "seed": 0,
-            "max_tokens": 1024,
+            "max_tokens": 2048,
             "chat_template_kwargs": {"enable_thinking": False},
             "skip_special_tokens": not word_timestamps,
             "spaces_between_special_tokens": False,

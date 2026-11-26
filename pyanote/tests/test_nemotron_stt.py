@@ -56,8 +56,9 @@ class NemotronTests(unittest.TestCase):
 
     def test_transcribe_sends_concurrent_wav_requests_and_keeps_clip_order(self):
         first_two = Barrier(2, timeout=3)
-        self.audio[30 * 16000] = 0.25
-        self.audio[60 * 16000] = 0.5
+        waveform = np.zeros(245 * 16000, dtype=np.float32)
+        waveform[120 * 16000] = 0.25
+        waveform[240 * 16000] = 0.5
 
         def handler(request):
             self.assertEqual(
@@ -86,18 +87,18 @@ class NemotronTests(unittest.TestCase):
                     (wav.getnchannels(), wav.getframerate(), wav.getsampwidth()),
                     (1, 16000, 2),
                 )
-                if wav.getnframes() == 30 * 16000:
+                if wav.getnframes() == 120 * 16000:
                     first_two.wait()
                 sample = int.from_bytes(wav.readframes(1), "little", signed=True)
             return completion({0: "one", 8192: "two", 16384: "three"}[sample])
 
         with self.mock_client(handler):
             self.assertEqual(
-                self.adapter.transcribe(self.audio),
+                self.adapter.transcribe(waveform),
                 [
-                    {"start": 0, "end": 30, "text": "one"},
-                    {"start": 30, "end": 60, "text": "two"},
-                    {"start": 60, "end": 65, "text": "three"},
+                    {"start": 0, "end": 120, "text": "one"},
+                    {"start": 120, "end": 240, "text": "two"},
+                    {"start": 240, "end": 245, "text": "three"},
                 ],
             )
 
