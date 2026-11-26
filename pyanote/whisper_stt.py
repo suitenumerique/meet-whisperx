@@ -1,12 +1,11 @@
 """Batched Whisper large-v2 adapter for pyannoteAI's public STT interface."""
 
 import logging
-from math import isfinite
 from time import perf_counter
 
 from faster_whisper import BatchedInferencePipeline, WhisperModel
 from pyannoteai.stt import STT
-
+from stt_audio import clip_samples
 
 logger = logging.getLogger("pyanote")
 
@@ -36,30 +35,12 @@ class BatchedWhisperSTT(STT):
 
     def _clip_timestamps(self, num_samples, cut_points):
         """Convert safe cuts in seconds to contiguous, context-sized clips."""
-        boundaries = [0]
-        for point in () if cut_points is None else cut_points:
-            point = float(point)
-            if not isfinite(point):
-                raise ValueError("Cut points must be finite timestamps in seconds")
-            sample = round(point * self.sample_rate)
-            if sample < boundaries[-1] or sample > num_samples:
-                raise ValueError("Cut points must be ordered and within the waveform")
-            boundaries.append(sample)
-        boundaries.append(num_samples)
-
-        max_samples = round(self.target_max_duration * self.sample_rate)
-        clips = []
-        for start, end in zip(boundaries, boundaries[1:]):
-            # Safe cuts are approximate; split oversized intervals so Whisper
-            # cannot silently truncate them to its context window.
-            for chunk_start in range(start, end, max_samples):
-                clips.append(
-                    {
-                        "start": chunk_start / self.sample_rate,
-                        "end": min(chunk_start + max_samples, end) / self.sample_rate,
-                    }
-                )
-        return clips
+        return [
+            {"start": start / self.sample_rate, "end": end / self.sample_rate}
+            for start, end in clip_samples(
+                num_samples, cut_points, self.sample_rate, self.target_max_duration
+            )
+        ]
 
     def apply(self, file, cut_points=None):
         try:

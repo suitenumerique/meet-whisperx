@@ -1,0 +1,178 @@
+"""Batched Nemotron Transcribe FP8 client for pyannoteAI."""
+
+from base64 import b64encode
+from concurrent.futures import ThreadPoolExecutor
+from functools import partial
+from io import BytesIO
+import logging
+from time import perf_counter
+import wave
+
+import httpx
+from pyannoteai.stt import STT
+from stt_audio import clip_samples
+
+logger = logging.getLogger("pyanote")
+MODEL_ID = "nvidia/NVIDIA-Nemotron-3.5-Transcribe-30B-A4B-FP8"
+TRANSCRIPTION_PROMPT = (
+    "Transcribe the audio word for word in the original languages. Preserve fillers, "
+    "hesitations, repetitions, false starts, and language switches. Preserve the exact "
+    "names, numbers, and units you hear. Use punctuation and capitalization. "
+    "Return only the transcript, without translation, paraphrase, or invented words."
+)
+
+
+def wav_data_url(audio, sample_rate):
+    pcm = (audio * 32768).round().clip(-32768, 32767).astype("<i2")
+    buffer = BytesIO()
+    with wave.open(buffer, "wb") as wav:
+        wav.setnchannels(1)
+        wav.setsampwidth(2)
+        wav.setframerate(sample_rate)
+        wav.writeframes(pcm.tobytes())
+    return "data:audio/wav;base64," + b64encode(buffer.getvalue()).decode("ascii")
+
+
+class BatchedNemotronSTT(STT):
+    id = MODEL_ID
+    sample_rate = 16000
+    target_max_duration = 30
+
+    def __init__(self, batch_size=8, *, base_url, context_terms=(), context=None):
+        if batch_size < 1:
+            raise ValueError("STT batch size must be at least 1")
+        self.batch_size = batch_size
+        self.base_url = base_url.rstrip("/")
+        self.prompt = TRANSCRIPTION_PROMPT
+        if context or context_terms:
+            self.prompt += "\nUse the hints below only to disambiguate what is spoken."
+        if context:
+            self.prompt += "\nRecording context: " + context
+        if context_terms:
+            self.prompt += "\nContext terms: " + ", ".join(context_terms)
+
+    def _transcribe_clip(self, bounds, *, client, waveform, word_timestamps):
+        start, end = bounds
+        offset = start / self.sample_rate
+        end_time = end / self.sample_rate
+        url = wav_data_url(waveform[start:end], self.sample_rate)
+        body = {
+            "model": self.id,
+            "messages": [
+                {
+                    "role": "user",
+                    "content": [
+                        {"type": "text", "text": self.prompt},
+                        {"type": "audio_url", "audio_url": {"url": url}},
+                    ],
+                }
+            ],
+            "temperature": 0,
+            "top_p": 1,
+            "seed": 0,
+            "max_tokens": 1024,
+            "chat_template_kwargs": {"enable_thinking": False},
+            "skip_special_tokens": not word_timestamps,
+            "spaces_between_special_tokens": False,
+        }
+        if word_timestamps:
+            body["mm_processor_kwargs"] = {"capture_ctc_timestamps": True}
+        try:
+            response = client.post(f"{self.base_url}/chat/completions", json=body)
+            response.raise_for_status()
+            result = response.json()
+            choice = result["choices"][0]
+            if choice["finish_reason"] != "stop":
+                raise ValueError(f"unexpected finish reason: {choice['finish_reason']}")
+            text = (choice["message"]["content"] or "").strip()
+            words = []
+            if word_timestamps:
+                alignment = result.get("ctc_timestamps")
+                if alignment is None:
+                    raise ValueError(
+                        "missing CTC timestamps; check the NeMo middleware"
+                    )
+                if alignment["error"] is not None:
+                    raise ValueError(f"CTC alignment failed: {alignment['error']}")
+                words = [
+                    (
+                        min(end_time, offset + float(word["start"])),
+                        min(end_time, offset + float(word["end"])),
+                        word["word"].strip(),
+                    )
+                    for word in alignment["words"]
+                ]
+        except (
+            httpx.HTTPError,
+            ValueError,
+            TypeError,
+            KeyError,
+            IndexError,
+            AttributeError,
+        ) as error:
+            raise RuntimeError(
+                f"Nemotron request failed at {offset:.3f}s: {error}"
+            ) from error
+
+        return {"start": offset, "end": end_time, "text": text}, words
+
+    def _transcribe(self, waveform, cut_points=None, *, word_timestamps=False):
+        clips = clip_samples(
+            len(waveform), cut_points, self.sample_rate, self.target_max_duration
+        )
+        if not clips:
+            return [], []
+        started = perf_counter()
+        logger.info(
+            "Starting Nemotron FP8 ASR (clips=%d, batch_size=%d, endpoint=%s)",
+            len(clips),
+            self.batch_size,
+            self.base_url,
+        )
+        workers = min(self.batch_size, len(clips))
+        with (
+            httpx.Client(
+                timeout=300,
+                limits=httpx.Limits(
+                    max_connections=workers, max_keepalive_connections=workers
+                ),
+                trust_env=False,
+            ) as client,
+            ThreadPoolExecutor(max_workers=workers) as executor,
+        ):
+            transcribe_clip = partial(
+                self._transcribe_clip,
+                client=client,
+                waveform=waveform,
+                word_timestamps=word_timestamps,
+            )
+            # vLLM schedules concurrent requests together. Consume results in clip order.
+            segments = []
+            words = []
+            for segment, clip_words in executor.map(transcribe_clip, clips):
+                segments.append(segment)
+                words.extend(clip_words)
+
+        elapsed = perf_counter() - started
+        duration = len(waveform) / self.sample_rate
+        logger.info(
+            "Nemotron FP8 ASR finished in %.2fs (audio=%.2fs, RTFx=%.2f, word_timestamps=%s)",
+            elapsed,
+            duration,
+            duration / elapsed,
+            word_timestamps,
+        )
+        return segments, words
+
+    def transcribe(self, waveform):
+        segments, _ = self._transcribe(waveform)
+        return segments
+
+    def apply(self, file, cut_points=None):
+        try:
+            waveform = file["waveform"].squeeze(0).cpu().numpy()
+            _, words = self._transcribe(waveform, cut_points, word_timestamps=True)
+            return words
+        except Exception:
+            logger.exception("Nemotron ASR failed (batch_size=%d)", self.batch_size)
+            raise

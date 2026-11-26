@@ -1,4 +1,4 @@
-"""Transcribe one file with pyannoteAI Local and Whisper large-v2."""
+"""Transcribe one file with Whisper or Nemotron and pyannoteAI Local."""
 
 import argparse
 import json
@@ -6,7 +6,6 @@ import logging
 import os
 from pathlib import Path
 from time import perf_counter
-
 
 logger = logging.getLogger("pyanote")
 
@@ -17,12 +16,41 @@ def main():
     inputs.add_argument("audio", nargs="?", type=Path, help="Input audio/video file")
     inputs.add_argument("--audio-file", type=Path, help="File to transcribe")
     parser.add_argument(
-        "--warmup-file", type=Path, help="Short audio file to process once before the input"
+        "--warmup-file",
+        type=Path,
+        help="Short audio file to process once before the input",
     )
     parser.add_argument("-o", "--output", type=Path, help="Output JSON path")
-    parser.add_argument("--batch-size", type=int, default=8, help="Diarization batch size")
     parser.add_argument(
-        "--stt-batch-size", type=int, default=8, help="Whisper ASR batch size"
+        "--batch-size", type=int, default=8, help="Diarization batch size"
+    )
+    parser.add_argument(
+        "--stt-backend",
+        choices=("whisper", "nemotron"),
+        default="whisper",
+        help="ASR backend (default: whisper)",
+    )
+    parser.add_argument(
+        "--stt-batch-size", type=int, default=8, help="ASR batch size (default: 8)"
+    )
+    parser.add_argument(
+        "--stt-only",
+        action="store_true",
+        help="Benchmark Nemotron and save clip transcripts without speaker labels",
+    )
+    parser.add_argument(
+        "--dictionary",
+        type=Path,
+        metavar="FILE",
+        help="UTF-8 vocabulary hints for Nemotron, one term or phrase per line",
+    )
+    parser.add_argument(
+        "--context", metavar="TEXT", help="Brief recording background for Nemotron"
+    )
+    parser.add_argument(
+        "--nemotron-url",
+        default="http://127.0.0.1:8000/v1",
+        help="vLLM API base URL for Nemotron (default: %(default)s)",
     )
     parser.add_argument(
         "--mode", choices=("accuracy", "balance", "speed"), default="accuracy"
@@ -33,18 +61,44 @@ def main():
         parser.error(f"Input file does not exist: {args.audio}")
     if args.warmup_file is not None and not args.warmup_file.is_file():
         parser.error(f"Warm-up file does not exist: {args.warmup_file}")
-    if args.batch_size < 8:
+    if not args.stt_only and args.batch_size < 8:
         parser.error("--batch-size must be at least 8")
     if args.stt_batch_size < 1:
         parser.error("--stt-batch-size must be at least 1")
+    if args.stt_only and args.stt_backend != "nemotron":
+        parser.error("--stt-only requires --stt-backend nemotron")
+    if args.context is not None:
+        if args.stt_backend != "nemotron":
+            parser.error("--context requires --stt-backend nemotron")
+        args.context = args.context.strip()
+        if not args.context:
+            parser.error("--context must contain text")
+    context_terms = ()
+    if args.dictionary is not None:
+        if args.stt_backend != "nemotron":
+            parser.error("--dictionary requires --stt-backend nemotron")
+        try:
+            lines = args.dictionary.read_text(encoding="utf-8-sig").splitlines()
+        except (OSError, UnicodeError) as error:
+            parser.error(f"Could not read dictionary {args.dictionary}: {error}")
+        context_terms = tuple(term for line in lines if (term := line.strip()))
+        if not context_terms:
+            parser.error("--dictionary must contain at least one term")
     key = os.environ.get("PYA_JOBS_KEY")
-    if not key:
+    if not args.stt_only and not key:
         parser.error("Set PYA_JOBS_KEY to your pyannoteAI Run jobs API key")
-    output = args.output or args.audio.with_suffix(".transcription.json")
+    suffix = ".transcription.json"
+    if args.stt_backend == "nemotron":
+        suffix = (
+            ".nemotron-asr.json" if args.stt_only else ".nemotron.transcription.json"
+        )
+    output = args.output or args.audio.with_suffix(suffix)
     if output.resolve() == args.audio.resolve():
         parser.error("Output must differ from the input file")
     if args.warmup_file is not None and output.resolve() == args.warmup_file.resolve():
         parser.error("Output must differ from the warm-up file")
+    if args.dictionary is not None and output.resolve() == args.dictionary.resolve():
+        parser.error("Output must differ from the dictionary file")
 
     logging.basicConfig(
         level=logging.INFO,
@@ -53,16 +107,40 @@ def main():
     )
     started = perf_counter()
     logger.info("Starting job: %s", args.audio)
+    if args.stt_backend == "nemotron":
+        from nemotron_stt import BatchedNemotronSTT
+
+        stt = BatchedNemotronSTT(
+            batch_size=args.stt_batch_size,
+            base_url=args.nemotron_url,
+            context_terms=context_terms,
+            context=args.context,
+        )
+        if args.stt_only:
+            from faster_whisper.audio import decode_audio
+
+            if args.warmup_file is not None:
+                logger.info("Starting warm-up: %s", args.warmup_file)
+                stt.transcribe(decode_audio(str(args.warmup_file), stt.sample_rate))
+            logger.info("Transcribing benchmark input: %s", args.audio)
+            segments = stt.transcribe(decode_audio(str(args.audio), stt.sample_rate))
+            save_result(output, {"model": stt.id, "dtype": "fp8", "segments": segments})
+            print(" ".join(segment["text"] for segment in segments if segment["text"]))
+            return
+    else:
+        from whisper_stt import BatchedWhisperSTT
+
+        stt = BatchedWhisperSTT(batch_size=args.stt_batch_size)
+
     logger.info("Importing inference libraries")
     from pyannoteai.local import Pipeline
-    from whisper_stt import BatchedWhisperSTT
 
     logger.info("Inference libraries imported")
-    stt = BatchedWhisperSTT(batch_size=args.stt_batch_size)
     stage_started = perf_counter()
     logger.info(
         "Loading pyannote pipeline (batch_size=%d, mode=%s)",
-        args.batch_size, args.mode,
+        args.batch_size,
+        args.mode,
     )
     pipeline = Pipeline(key, batch_size=args.batch_size, mode=args.mode)
     logger.info("Pyannote pipeline loaded in %.2fs", perf_counter() - stage_started)
@@ -79,12 +157,7 @@ def main():
         )
         result = pipeline.transcribe(str(args.audio), stt)
         logger.info("Full pipeline finished in %.2fs", perf_counter() - stage_started)
-        logger.info("Saving transcription to %s", output)
-        output.parent.mkdir(parents=True, exist_ok=True)
-        output.write_text(
-            json.dumps(result, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
-        )
-        logger.info("Transcription saved")
+        save_result(output, result)
         for turn in result["turn_level_transcription"]:
             print(
                 f"{turn['start']:8.2f}–{turn['end']:8.2f} "
@@ -95,6 +168,15 @@ def main():
         pipeline.drop()
         logger.info("Pyannote pipeline released")
     logger.info("Job finished in %.2fs", perf_counter() - started)
+
+
+def save_result(output, result):
+    logger.info("Saving transcription to %s", output)
+    output.parent.mkdir(parents=True, exist_ok=True)
+    output.write_text(
+        json.dumps(result, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
+    )
+    logger.info("Transcription saved")
 
 
 if __name__ == "__main__":

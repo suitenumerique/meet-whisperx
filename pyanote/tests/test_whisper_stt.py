@@ -18,7 +18,10 @@ def load_adapter():
         "whisper_stt", Path(__file__).resolve().parents[1] / "whisper_stt.py"
     )
     module = importlib.util.module_from_spec(spec)
-    with patch.dict(sys.modules, {"faster_whisper": faster, "pyannoteai.stt": stt}):
+    with (
+        patch.dict(sys.modules, {"faster_whisper": faster, "pyannoteai.stt": stt}),
+        patch.object(sys, "path", [str(Path(spec.origin).parent), *sys.path]),
+    ):
         spec.loader.exec_module(module)
     return module.BatchedWhisperSTT
 
