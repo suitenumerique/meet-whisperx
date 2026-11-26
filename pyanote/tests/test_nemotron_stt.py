@@ -144,11 +144,19 @@ class NemotronTests(unittest.TestCase):
                 ctc_timestamps={"error": None, "words": words},
             )
 
-        with self.mock_client(handler):
+        with (
+            self.mock_client(handler),
+            self.assertLogs("pyanote", level="DEBUG") as logs,
+        ):
             self.assertEqual(
                 self.adapter.apply({"waveform": waveform}, [28.0]),
                 [(29.0, 29.5, "bonjour")],
             )
+        messages = "\n".join(logs.output)
+        self.assertIn("Entered Nemotron STT.apply", messages)
+        self.assertIn("waveform ready on CPU", messages)
+        self.assertIn("returned HTTP 200", messages)
+        self.assertIn("Nemotron STT.apply returned", messages)
 
     def test_reports_missing_timestamps_and_incomplete_generation(self):
         for response, error in [

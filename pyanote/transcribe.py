@@ -24,6 +24,12 @@ def main():
     )
     parser.add_argument("-o", "--output", type=Path, help="Output JSON path")
     parser.add_argument(
+        "-v",
+        "--verbose",
+        action="store_true",
+        help="Show pyannote progress and ASR timings",
+    )
+    parser.add_argument(
         "--batch-size", type=int, default=8, help="Diarization batch size"
     )
     parser.add_argument(
@@ -116,6 +122,7 @@ def main():
         format="%(asctime)s %(levelname)s %(message)s",
         datefmt="%Y-%m-%dT%H:%M:%S%z",
     )
+    logger.setLevel(logging.DEBUG if args.verbose else logging.NOTSET)
     with ExitStack() as resources:
         run_job(args, key, output, context_terms, resources)
 
@@ -172,11 +179,12 @@ def run_job(args, key, output, context_terms, resources):
     )
     pipeline = Pipeline(key, batch_size=args.batch_size, mode=args.mode)
     logger.info("Pyannote pipeline loaded in %.2fs", perf_counter() - stage_started)
+    pipeline_options = {"verbose": True} if args.verbose else {}
     try:
         if args.warmup_file is not None:
             stage_started = perf_counter()
             logger.info("Starting warm-up: %s", args.warmup_file)
-            pipeline.transcribe(str(args.warmup_file), stt)
+            pipeline.transcribe(str(args.warmup_file), stt, **pipeline_options)
             logger.info("Warm-up finished in %.2fs", perf_counter() - stage_started)
         if args.stt_backend == "nemotron":
             stt.audio_duration = None
@@ -185,7 +193,7 @@ def run_job(args, key, output, context_terms, resources):
             "Starting full pipeline for %s: diarization, ASR, and speaker assignment",
             args.audio,
         )
-        result = pipeline.transcribe(str(args.audio), stt)
+        result = pipeline.transcribe(str(args.audio), stt, **pipeline_options)
         logger.info("Full pipeline finished in %.2fs", perf_counter() - stage_started)
         turns = result["turn_level_transcription"]
         for turn in turns:

@@ -93,9 +93,22 @@ class BatchedNemotronSTT(STT):
         if word_timestamps:
             body["mm_processor_kwargs"] = {"capture_ctc_timestamps": True}
         try:
+            logger.debug(
+                "Sending Nemotron clip %.3f–%.3fs (WAV prepared in %.3fs)",
+                offset,
+                end_time,
+                encode_elapsed,
+            )
             request_started = perf_counter()
             response = self._client.post(f"{self.base_url}/chat/completions", json=body)
             request_elapsed = perf_counter() - request_started
+            logger.debug(
+                "Nemotron clip %.3f–%.3fs returned HTTP %d in %.3fs",
+                offset,
+                end_time,
+                response.status_code,
+                request_elapsed,
+            )
             response.raise_for_status()
             result = response.json()
             choice = result["choices"][0]
@@ -139,10 +152,17 @@ class BatchedNemotronSTT(STT):
         )
 
     def _transcribe(self, waveform, cut_points=None, *, word_timestamps=False):
+        prep_started = perf_counter()
         duration = len(waveform) / self.sample_rate
         self.audio_duration = duration
         clips = clip_samples(
             len(waveform), cut_points, self.sample_rate, self.target_max_duration
+        )
+        logger.debug(
+            "Prepared %d Nemotron clips from %.3fs of audio in %.3fs",
+            len(clips),
+            duration,
+            perf_counter() - prep_started,
         )
         if not clips:
             return [], []
@@ -186,9 +206,23 @@ class BatchedNemotronSTT(STT):
         return segments
 
     def apply(self, file, cut_points=None):
+        started = perf_counter()
+        logger.debug("Entered Nemotron STT.apply")
         try:
-            waveform = file["waveform"].squeeze(0).cpu().numpy()
+            source = file["waveform"]
+            waveform = source.squeeze(0).cpu().numpy()
+            logger.debug(
+                "Nemotron STT waveform ready on CPU in %.3fs (source_device=%s, samples=%d)",
+                perf_counter() - started,
+                source.device,
+                len(waveform),
+            )
             _, words = self._transcribe(waveform, cut_points, word_timestamps=True)
+            logger.debug(
+                "Nemotron STT.apply returned after %.3fs (words=%d)",
+                perf_counter() - started,
+                len(words),
+            )
             return words
         except Exception:
             logger.exception("Nemotron ASR failed (batch_size=%d)", self.batch_size)
