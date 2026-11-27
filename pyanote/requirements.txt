@@ -1,4 +1,4 @@
-pyannoteai-local[io]==4.0.0
+pyannoteai-local[io]==4.2.0
 pyannoteai-stt[faster-whisper]==0.2.1
 httpx==0.28.1
 pydantic>=2,<3

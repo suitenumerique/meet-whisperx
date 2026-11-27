@@ -27,7 +27,7 @@ def main():
         "-v",
         "--verbose",
         action="store_true",
-        help="Show pyannote progress and ASR timings",
+        help="Show pyannote progress, CPU activity between ASR calls, and ASR timings",
     )
     parser.add_argument(
         "--batch-size", type=int, default=8, help="Diarization batch size"
@@ -179,12 +179,11 @@ def run_job(args, key, output, context_terms, resources):
     )
     pipeline = Pipeline(key, batch_size=args.batch_size, mode=args.mode)
     logger.info("Pyannote pipeline loaded in %.2fs", perf_counter() - stage_started)
-    pipeline_options = {"verbose": True} if args.verbose else {}
     try:
         if args.warmup_file is not None:
             stage_started = perf_counter()
             logger.info("Starting warm-up: %s", args.warmup_file)
-            pipeline.transcribe(str(args.warmup_file), stt, **pipeline_options)
+            transcribe_file(pipeline, args.warmup_file, stt, args.verbose, "warm-up")
             logger.info("Warm-up finished in %.2fs", perf_counter() - stage_started)
         if args.stt_backend == "nemotron":
             stt.audio_duration = None
@@ -193,7 +192,7 @@ def run_job(args, key, output, context_terms, resources):
             "Starting full pipeline for %s: diarization, ASR, and speaker assignment",
             args.audio,
         )
-        result = pipeline.transcribe(str(args.audio), stt, **pipeline_options)
+        result = transcribe_file(pipeline, args.audio, stt, args.verbose, "input")
         logger.info("Full pipeline finished in %.2fs", perf_counter() - stage_started)
         turns = result["turn_level_transcription"]
         for turn in turns:
@@ -219,6 +218,16 @@ def run_job(args, key, output, context_terms, resources):
         pipeline.drop()
         logger.info("Pyannote pipeline released")
     logger.info("Job finished in %.2fs", perf_counter() - started)
+
+
+def transcribe_file(pipeline, path, stt, verbose, stage):
+    if not verbose:
+        return pipeline.transcribe(str(path), stt)
+
+    from pyannote_diagnostics import monitor_pyannote
+
+    with monitor_pyannote(stt, stage):
+        return pipeline.transcribe(str(path), stt, verbose=True)
 
 
 def json_default(value):
