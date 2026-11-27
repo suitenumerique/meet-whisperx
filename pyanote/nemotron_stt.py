@@ -38,11 +38,21 @@ class BatchedNemotronSTT(STT):
     sample_rate = 16000
     target_max_duration = 60 * 5
 
-    def __init__(self, batch_size=8, *, base_url, context_terms=(), context=None):
+    def __init__(
+        self,
+        batch_size=8,
+        *,
+        base_url,
+        context_terms=(),
+        context=None,
+        word_timestamps=True,
+    ):
         if batch_size < 1:
             raise ValueError("STT batch size must be at least 1")
         self.batch_size = batch_size
         self.audio_duration = None
+        self.word_timestamps = word_timestamps
+        self.unaligned_transcripts = []
         self.base_url = base_url.rstrip("/")
         self.prompt = TRANSCRIPTION_PROMPT
         if context or context_terms:
@@ -64,7 +74,9 @@ class BatchedNemotronSTT(STT):
         self._executor.shutdown()
         self._client.close()
 
-    def _transcribe_clip(self, bounds, *, waveform, word_timestamps):
+    def _transcribe_clip(
+        self, bounds, *, waveform, word_timestamps, keep_special_tokens
+    ):
         start, end = bounds
         offset = start / self.sample_rate
         end_time = end / self.sample_rate
@@ -87,7 +99,7 @@ class BatchedNemotronSTT(STT):
             "seed": 0,
             "max_tokens": 2048,
             "chat_template_kwargs": {"enable_thinking": False},
-            "skip_special_tokens": not word_timestamps,
+            "skip_special_tokens": not (word_timestamps or keep_special_tokens),
             "spaces_between_special_tokens": False,
         }
         if word_timestamps:
@@ -151,7 +163,14 @@ class BatchedNemotronSTT(STT):
             request_elapsed,
         )
 
-    def _transcribe(self, waveform, cut_points=None, *, word_timestamps=False):
+    def _transcribe(
+        self,
+        waveform,
+        cut_points=None,
+        *,
+        word_timestamps=False,
+        keep_special_tokens=False,
+    ):
         prep_started = perf_counter()
         duration = len(waveform) / self.sample_rate
         self.audio_duration = duration
@@ -174,7 +193,10 @@ class BatchedNemotronSTT(STT):
             self.base_url,
         )
         transcribe_clip = partial(
-            self._transcribe_clip, waveform=waveform, word_timestamps=word_timestamps
+            self._transcribe_clip,
+            waveform=waveform,
+            word_timestamps=word_timestamps,
+            keep_special_tokens=keep_special_tokens,
         )
         # vLLM schedules concurrent requests together. Consume results in clip order.
         segments = []
@@ -217,7 +239,16 @@ class BatchedNemotronSTT(STT):
                 source.device,
                 len(waveform),
             )
-            _, words = self._transcribe(waveform, cut_points, word_timestamps=True)
+            segments, words = self._transcribe(
+                waveform,
+                cut_points,
+                word_timestamps=self.word_timestamps,
+                keep_special_tokens=True,
+            )
+            if not self.word_timestamps:
+                self.unaligned_transcripts.extend(
+                    segment["text"] for segment in segments if segment["text"]
+                )
             logger.debug(
                 "Nemotron STT.apply returned after %.3fs (words=%d)",
                 perf_counter() - started,

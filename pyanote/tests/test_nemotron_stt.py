@@ -158,6 +158,23 @@ class NemotronTests(unittest.TestCase):
         self.assertIn("returned HTTP 200", messages)
         self.assertIn("Nemotron STT.apply returned", messages)
 
+    def test_apply_can_skip_ctc_and_keep_raw_clip_text(self):
+        self.adapter.word_timestamps = False
+        waveform = Mock()
+        waveform.squeeze.return_value.cpu.return_value.numpy.return_value = self.audio[
+            : 5 * 16000
+        ]
+
+        def handler(request):
+            body = json.loads(request.content)
+            self.assertNotIn("mm_processor_kwargs", body)
+            self.assertFalse(body["skip_special_tokens"])
+            return completion("Bonjour.")
+
+        with self.mock_client(handler):
+            self.assertEqual(self.adapter.apply({"waveform": waveform}, [2.0]), [])
+        self.assertEqual(self.adapter.unaligned_transcripts, ["Bonjour.", "Bonjour."])
+
     def test_reports_missing_timestamps_and_incomplete_generation(self):
         for response, error in [
             (completion("partial", finish_reason="length"), "finish reason: length"),

@@ -47,6 +47,11 @@ def main():
         help="Benchmark Nemotron and save clip transcripts without speaker labels",
     )
     parser.add_argument(
+        "--no-word-timestamps",
+        action="store_true",
+        help="Skip Nemotron CTC alignment while keeping pyannote's audio preparation",
+    )
+    parser.add_argument(
         "--dictionary",
         type=Path,
         metavar="FILE",
@@ -78,6 +83,8 @@ def main():
         parser.error("--stt-batch-size must be at least 1")
     if args.stt_only and args.stt_backend != "nemotron":
         parser.error("--stt-only requires --stt-backend nemotron")
+    if args.no_word_timestamps and args.stt_backend != "nemotron":
+        parser.error("--no-word-timestamps requires --stt-backend nemotron")
     if args.language is not None:
         if args.stt_backend != "nemotron":
             parser.error("--language requires --stt-backend nemotron")
@@ -106,9 +113,12 @@ def main():
         parser.error("Set PYA_JOBS_KEY to your pyannoteAI Run jobs API key")
     suffix = ".transcription.json"
     if args.stt_backend == "nemotron":
-        suffix = (
-            ".nemotron-asr.json" if args.stt_only else ".nemotron.transcription.json"
-        )
+        if args.stt_only:
+            suffix = ".nemotron-asr.json"
+        elif args.no_word_timestamps:
+            suffix = ".nemotron.no-word-timestamps.json"
+        else:
+            suffix = ".nemotron.transcription.json"
     output = args.output or args.audio.with_suffix(suffix)
     if output.resolve() == args.audio.resolve():
         parser.error("Output must differ from the input file")
@@ -133,6 +143,7 @@ def run_job(args, key, output, context_terms, resources):
     if args.stt_backend == "nemotron":
         # Make the shared API schema importable when running this file directly.
         sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+        from app.schemas.audio import AudioTranscriptionVerbose
         from faster_whisper.audio import decode_audio
         from nemotron_stt import BatchedNemotronSTT
         from verbose_transcription import build_verbose_transcription
@@ -142,6 +153,7 @@ def run_job(args, key, output, context_terms, resources):
             base_url=args.nemotron_url,
             context_terms=context_terms,
             context=args.context,
+            word_timestamps=not args.no_word_timestamps,
         )
         resources.callback(stt.close)
         if args.stt_only:
@@ -187,6 +199,8 @@ def run_job(args, key, output, context_terms, resources):
             logger.info("Warm-up finished in %.2fs", perf_counter() - stage_started)
         if args.stt_backend == "nemotron":
             stt.audio_duration = None
+        if args.no_word_timestamps:
+            stt.unaligned_transcripts.clear()
         stage_started = perf_counter()
         logger.info(
             "Starting full pipeline for %s: diarization, ASR, and speaker assignment",
@@ -194,24 +208,37 @@ def run_job(args, key, output, context_terms, resources):
         )
         result = transcribe_file(pipeline, args.audio, stt, args.verbose, "input")
         logger.info("Full pipeline finished in %.2fs", perf_counter() - stage_started)
-        turns = result["turn_level_transcription"]
-        for turn in turns:
-            print(
-                f"{turn['start']:8.2f}–{turn['end']:8.2f} "
-                f"{turn['speaker']}: {turn['text']}",
-                flush=True,
-            )
-        if args.stt_backend == "nemotron":
-            duration = stt.audio_duration
-            if duration is None:
-                waveform = decode_audio(str(args.audio), stt.sample_rate)
-                duration = len(waveform) / stt.sample_rate
-            result = build_verbose_transcription(
-                turns,
-                result["word_level_transcription"],
+        if args.no_word_timestamps:
+            text = "\n".join(stt.unaligned_transcripts)
+            print(text, flush=True)
+            waveform = decode_audio(str(args.audio), stt.sample_rate)
+            result = AudioTranscriptionVerbose(
                 language=args.language or result.get("language") or "und",
-                duration=duration,
+                duration=len(waveform) / stt.sample_rate,
+                text=text,
+                segments=[],
+                words=[],
+                word_segments=[],
             ).model_dump(mode="json")
+        else:
+            turns = result["turn_level_transcription"]
+            for turn in turns:
+                print(
+                    f"{turn['start']:8.2f}–{turn['end']:8.2f} "
+                    f"{turn['speaker']}: {turn['text']}",
+                    flush=True,
+                )
+            if args.stt_backend == "nemotron":
+                duration = stt.audio_duration
+                if duration is None:
+                    waveform = decode_audio(str(args.audio), stt.sample_rate)
+                    duration = len(waveform) / stt.sample_rate
+                result = build_verbose_transcription(
+                    turns,
+                    result["word_level_transcription"],
+                    language=args.language or result.get("language") or "und",
+                    duration=duration,
+                ).model_dump(mode="json")
         save_result(output, result)
     finally:
         logger.info("Releasing pyannote pipeline")
